@@ -19,8 +19,6 @@ jobs:
           node-version: 24
       - run: node test/check.mjs
       - run: node scripts/fetch-parking.mjs
-        env:
-          DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
       - run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'

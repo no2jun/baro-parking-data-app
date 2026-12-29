@@ -1,91 +1,54 @@
-// 공공데이터 API 에서 전국 주차장을 받아 docs/parking.json 을 갱신한다.
-// 실행: DATA_GO_KR_KEY=인증키 node scripts/fetch-parking.mjs
+// 공공데이터포털에서 전국 주차장을 받아 docs/parking.json 을 갱신한다.
+// 실행: node scripts/fetch-parking.mjs
 import { readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { toLots } from './build-parking-data.mjs'
 
-const API = 'https://api.data.go.kr/openapi/tn_pubr_prkplce_info_api'
-const PAGE_SIZE = 1000
-
-// 앱이 쓰는 항목만: API 영문 이름 → CSV 한글 이름. (Colse, OperOper 는 API 원래 철자다)
-const FIELDS = {
-  prkplceNm: '주차장명',
-  prkplceSe: '주차장구분',
-  rdnmadr: '소재지도로명주소',
-  lnmadr: '소재지지번주소',
-  weekdayOperOpenHhmm: '평일운영시작시각',
-  weekdayOperColseHhmm: '평일운영종료시각',
-  satOperOperOpenHhmm: '토요일운영시작시각',
-  satOperCloseHhmm: '토요일운영종료시각',
-  holidayOperOpenHhmm: '공휴일운영시작시각',
-  holidayCloseOpenHhmm: '공휴일운영종료시각',
-  parkingchrgeInfo: '요금정보',
-  basicTime: '주차기본시간',
-  basicCharge: '주차기본요금',
-  addUnitTime: '추가단위시간',
-  addUnitCharge: '추가단위요금',
-  latitude: '위도',
-  longitude: '경도',
-  referenceDate: '데이터기준일자',
-}
+// 공식 오픈 API(api.data.go.kr)는 GitHub 서버에서 연결되지 않아, 포털의 CSV 버튼이 쓰는 주소에서 받는다.
+// shortcut: 문서화되지 않은 주소라 포털이 바뀌면 실패한다, 그때는 PC에서 API로 받는 방식으로 바꾼다.
+const BASE = 'https://www.data.go.kr/download'
+const PK = '15012896'
+const PAGE_SIZE = 10000
 
 /**
- * API 항목 하나를 CSV 행 모양으로 바꾼다. 항목이 하나도 안 맞으면 이후 검사에서 걸린다.
+ * JSON 을 받는다. 간헐적 실패에 대비해 3번까지 시도한다.
  *
  * @author Claude
  * @since 2026-12-29
  */
-export function toRow(item) {
-  return Object.fromEntries(Object.entries(FIELDS).map(([en, ko]) => [ko, String(item[en] ?? '').trim()]))
-}
-
-/**
- * 한 페이지를 받는다. 공공 API 는 간헐적으로 실패하므로 3번까지 시도한다.
- * 인증키가 로그에 남지 않도록 요청 주소는 어디에도 출력하지 않는다.
- *
- * @author Claude
- * @since 2026-12-29
- */
-async function fetchPage(key, pageNo, fetchFn, waitMs) {
-  // 'Encoding' 키(%가 있음)는 그대로, 'Decoding' 키는 인코딩해서 보낸다.
-  const serviceKey = key.includes('%') ? key : encodeURIComponent(key)
-  const url = `${API}?serviceKey=${serviceKey}&pageNo=${pageNo}&numOfRows=${PAGE_SIZE}&type=json`
+async function getJson(url, fetchFn, waitMs) {
   for (let attempt = 1; ; attempt++) {
     try {
-      const res = await fetchFn(url, { signal: AbortSignal.timeout(60_000) })
-      const text = await res.text()
-      let data
-      try {
-        data = JSON.parse(text)
-      } catch {
-        // 키 오류 등은 XML 로 온다.
-        throw new Error(`HTTP ${res.status}, JSON 이 아닌 응답: ${text.slice(0, 200).replaceAll(serviceKey, '***')}`)
-      }
-      const { header, body } = data.response ?? {}
-      if (header?.resultCode !== '00') throw new Error(`API 오류 ${header?.resultCode}: ${header?.resultMsg}`)
-      return body
+      const res = await fetchFn(url, { signal: AbortSignal.timeout(120_000) })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      return await res.json()
     } catch (error) {
-      if (attempt === 3) throw new Error(`${pageNo}쪽 실패: ${error.message} ${error.cause?.code ?? ''}`)
+      if (attempt === 3) throw new Error(`${url.split('?')[0]} 실패: ${error.message} ${error.cause?.code ?? ''}`)
       await new Promise((resolve) => setTimeout(resolve, waitMs * attempt))
     }
   }
 }
 
 /**
- * 전체 페이지를 받는다. 중간에 끊겨 일부만 받은 경우는 실패로 처리한다.
+ * 전체 행을 CSV 와 같은 한글 항목명으로 받는다. 일부만 받은 경우는 실패로 처리한다.
  *
  * @author Claude
  * @since 2026-12-29
  */
-export async function fetchAll(key, fetchFn = fetch, waitMs = 5_000) {
+export async function fetchRows(fetchFn = fetch, waitMs = 5_000) {
+  const head = await getJson(`${BASE}/columList.json?pk=${PK}&ext=CSV`, fetchFn, waitMs)
+  const total = Number(head.totalCount)
+  if (!(total > 0)) throw new Error(`전체 건수를 알 수 없습니다: ${head.totalCount}`)
   const items = []
-  for (let pageNo = 1; ; pageNo++) {
-    const body = await fetchPage(key, pageNo, fetchFn, waitMs)
-    const total = Number(body.totalCount)
-    items.push(...(body.items ?? []))
-    if (total > 0 && items.length >= total) return items
-    if (!body.items?.length || !(total > 0)) throw new Error(`전체 ${body.totalCount}건 중 ${items.length}건만 받았습니다`)
+  for (let page = 1; page <= Math.ceil(total / PAGE_SIZE); page++) {
+    const query = new URLSearchParams({ publicDataPk: PK, totalCount: total, svcTableNm: head.tableVO.svcTableNm, perPage: PAGE_SIZE, page })
+    for (const column of head.tableVO.colNmList) query.append('colNmList', column)
+    items.push(...(await getJson(`${BASE}/standard.json?${query}`, fetchFn, waitMs)))
   }
+  if (items.length < total) throw new Error(`전체 ${total}건 중 ${items.length}건만 받았습니다`)
+  return items.map((item) =>
+    Object.fromEntries(head.columList.map((c) => [c.columNm, String(item[c.columCode] ?? '').trim()])),
+  )
 }
 
 /**
@@ -100,9 +63,7 @@ export function checkCount(count, previous) {
 }
 
 async function main() {
-  const key = process.env.DATA_GO_KR_KEY?.trim()
-  if (!key) throw new Error('DATA_GO_KR_KEY 가 없습니다')
-  const lots = toLots((await fetchAll(key)).map(toRow))
+  const lots = toLots(await fetchRows())
   const file = new URL('../docs/parking.json', import.meta.url)
   checkCount(lots.length, JSON.parse(readFileSync(file, 'utf8')).length)
   writeFileSync(file, JSON.stringify(lots))

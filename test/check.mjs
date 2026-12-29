@@ -1,28 +1,32 @@
-// 실행: node test/check.mjs  (네트워크와 인증키 없이 동작)
+// 실행: node test/check.mjs  (네트워크 없이 동작)
 import assert from 'node:assert/strict'
 import { toLots } from '../scripts/build-parking-data.mjs'
-import { checkCount, fetchAll, toRow } from '../scripts/fetch-parking.mjs'
+import { checkCount, fetchRows } from '../scripts/fetch-parking.mjs'
 
-const item = {
-  prkplceNm: '시청 앞', prkplceSe: '공영', rdnmadr: '서울특별시 중구 세종대로 110', latitude: '37.5665', longitude: '126.978',
-  weekdayOperOpenHhmm: '09:00', weekdayOperColseHhmm: '18:00', satOperOperOpenHhmm: '00:00', satOperCloseHhmm: '23:59',
-  holidayOperOpenHhmm: '00:00', holidayCloseOpenHhmm: '00:00', parkingchrgeInfo: '유료',
-  basicTime: '30', basicCharge: '1000', addUnitTime: '10', addUnitCharge: '500', referenceDate: '2026-12-01',
+const row = {
+  주차장명: '시청 앞', 주차장구분: '공영', 소재지도로명주소: '서울특별시 중구 세종대로 110', 위도: '37.5665', 경도: '126.978',
+  평일운영시작시각: '09:00', 평일운영종료시각: '18:00', 토요일운영시작시각: '00:00', 토요일운영종료시각: '23:59',
+  공휴일운영시작시각: '00:00', 공휴일운영종료시각: '00:00', 요금정보: '유료',
+  주차기본시간: '30', 주차기본요금: '1000', 추가단위시간: '10', 추가단위요금: '500', 데이터기준일자: '2026-12-01',
 }
-assert.deepEqual(toLots([item, item, { ...item, prkplceSe: '민영' }].map(toRow)), [
+assert.deepEqual(toLots([row, row, { ...row, 주차장구분: '민영' }]), [
   ['시청 앞', 37.5665, 126.978, 2500, '09:00~18:00', '24시간', '', '서울특별시 중구 세종대로 110', '서울 중구', '2026-12-01'],
 ])
 
-const reply = (items, totalCount, resultCode = '00') => async () => ({
-  status: 200,
-  text: async () => JSON.stringify({ response: { header: { resultCode }, body: { items, totalCount } } }),
+// 가짜 포털: 첫 요청은 항목 정보, 이후는 데이터 쪽.
+const portal = (totalCount, pages) => async (url) => ({
+  ok: true,
+  json: async () =>
+    url.includes('columList')
+      ? { totalCount, tableVO: { svcTableNm: 't', colNmList: ['A'] }, columList: [{ columCode: 'A', columNm: '주차장명' }] }
+      : (pages[Number(new URL(url).searchParams.get('page')) - 1] ?? []),
 })
-let page = 0
-const paged = (url) => reply([++page], '3')(url)
-assert.deepEqual(await fetchAll('a+b=', paged, 0), [1, 2, 3])
-await assert.rejects(fetchAll('k', reply([], '3'), 0), /0건만/)
-await assert.rejects(fetchAll('k', reply([], 0, '30'), 0), /API 오류 30/)
-await assert.rejects(fetchAll('secretkey', async () => ({ status: 401, text: async () => '<e>secretkey</e>' }), 0), (e) => !e.message.includes('secretkey'))
+assert.deepEqual(await fetchRows(portal(10001, [Array(10000).fill({ A: ' x ' }), [{ A: 'y' }]]), 0).then((r) => [r.length, r[0], r.at(-1)]), [
+  10001, { 주차장명: 'x' }, { 주차장명: 'y' },
+])
+await assert.rejects(fetchRows(portal(3, [[{}]]), 0), /1건만/)
+await assert.rejects(fetchRows(portal(0, []), 0), /전체 건수/)
+await assert.rejects(fetchRows(async () => ({ ok: false, status: 500 }), 0), /HTTP 500/)
 
 checkCount(17000, 17495)
 assert.throws(() => checkCount(9999, 0), /뿐이라/)
